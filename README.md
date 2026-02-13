@@ -24,38 +24,37 @@ This project provides a middle path: an IAM architecture that gives agents enoug
 Each layer operates independently. An attacker must breach all four to cause harm.
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│                  DEPLOYMENT PIPELINE                         │
-│                                                              │
-│  ┌──────────┐   ┌──────────┐   ┌──────────────────┐          │
-│  │ AI Agent │──▶│ CDK Code │──▶│ cdk synth        │          │
-│  │ (Author) │   │ (Change) │   │ (CloudFormation) │          │
-│  └──────────┘   └──────────┘   └────────┬─────────┘          │
-│                                         │                   │
-│                     ┌───────────────────┼───────────────────┐
-│                     │                   │                   │
-│                     ▼                   ▼                   ▼
-│           ┌──────────────┐    ┌──────────────┐  ┌──────────────┐
-│           │  Security    │    │   Cost       │  │  Compliance  │
-│           │  Reviewer    │    │  Reviewer    │  │  Reviewer    │
-│           │  (Gate 1)    │    │  (Gate 2)    │  │  (Gate 3)    │
-│           └──────┬───────┘    └──────┬───────┘  └──────┬───────┘
-│                  │                   │                 │
-│                  └────────────┬───────┴─────────────────┘
-│                               │
-│                               ▼
-│                      ┌────────────────┐
-│                      │    Human       │
-│                      │   Approval     │
-│                      │   (Gate 4)     │
-│                      └────────┬───────┘
-│                               │
-│                               ▼
-│                      ┌────────────────┐
-│                      │  cdk deploy    │
-│                      │  (Execute)     │
-│                      └────────────────┘
-└──────────────────────────────────────────────────────────────┘
+
+                  DEPLOYMENT PIPELINE                             
+  ┌──────────┐   ┌──────────┐   ┌──────────────────┐          
+  │ AI Agent │──▶│ CDK Code │──▶│ cdk synth        │          
+  │ (Author) │   │ (Change) │   │ (CloudFormation) │          
+  └──────────┘   └──────────┘   └────────┬─────────┘          
+                                         │                   
+                     ┌───────────────────┼─────────────────┐
+                     │                   │                 │
+                     ▼                   ▼                 ▼
+           ┌──────────────┐    ┌──────────────┐  ┌─────────────┐
+           │  Security    │    │   Cost       │  │  Compliance │
+           │  Reviewer    │    │  Reviewer    │  │  Reviewer   │
+           │  (Gate 1)    │    │  (Gate 2)    │  │  (Gate 3)   │
+           └──────┬───────┘    └──────┬───────┘  └─────┬───────┘
+                  │                   │                │
+                  └────────────┬──────┴────────────────┘
+                               │
+                               ▼
+                      ┌────────────────┐
+                      │    Human       │
+                      │   Approval     │
+                      │   (Gate 4)     │
+                      └────────┬───────┘
+                               │
+                               ▼
+                      ┌────────────────┐
+                      │  cdk deploy    │
+                      │  (Execute)     │
+                      └────────────────┘
+
 ```
 
 **Layer 1: Identity (IAM Identity Center)** — Temporary credentials tied to human identity. No static keys on disk. Revocation is instant.
