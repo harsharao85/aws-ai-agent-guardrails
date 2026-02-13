@@ -1,0 +1,397 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AI Agent Guardrails - Base IAM setup. Permission boundary (service envelope + deny
+  guardrails) and scoped deployment role for AI coding agents (Claude Code, Cursor, Copilot).
+  Deploy once with admin credentials, then configure your AI agent to use the deploy role.
+
+# ---------- NOTE ON POLICY SPLIT ----------
+# AWS managed policies have a 6,144-character limit.
+# The CFN execution policy is split into 5 managed policies by service group.
+# All 5 are passed to: cdk bootstrap --cloudformation-execution-policies ARN1,ARN2,...
+# See execution-policies.yaml for the 5 CFN execution policies (not included in this template).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: myproject
+    Description: Resource name prefix for scoping permissions
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  CDKQualifier:
+    Type: String
+    Default: hnb659fds
+    Description: CDK bootstrap qualifier (default is hnb659fds)
+  TrustedPrincipalArn:
+    Type: String
+    Description: >
+      Exact ARN of the IAM Identity Center (SSO) role allowed to assume the
+      deploy role. Uses direct Principal matching for explicit trust boundaries.
+      Get this from IAM > Roles after creating the SSO permission set assignment.
+      Example: arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_DeployAccess_abc123def456
+    AllowedPattern: 'arn:aws:iam::\d{12}:(user|role)/.+'
+    ConstraintDescription: Must be a valid IAM user or role ARN
+
+Resources:
+
+  # ============================================================
+  # PERMISSION BOUNDARY — Service Envelope + Deny Guardrails
+  # ============================================================
+  # Applied to: (1) CFN execution role via cdk bootstrap --custom-permissions-boundary
+  #             (2) CDK-created roles (Lambda, custom resources) via CDK Aspect fallback
+  #
+  # Strategy: The boundary defines the PROJECT SERVICE PERIMETER — which AWS services
+  # your project is allowed to use. Any service NOT listed (DynamoDB, SQS, Step Functions,
+  # Glue, SageMaker, etc.) is blocked even if an IAM policy grants access.
+  #
+  # Fine-grained scoping (which actions, which resources) is handled by:
+  #   - 5 CFN execution policies (for CloudFormation infrastructure operations)
+  #   - Per-function IAM policies (for Lambda runtime operations)
+  #
+  # The boundary's security value comes from:
+  #   1. Service perimeter — limits blast radius to project services only
+  #   2. Deny guardrails — blocks credential escalation, org changes, boundary bypass
+  #   3. IAM action enumeration — only specific role/policy management actions allowed
+  # ============================================================
+
+  # NOTE: Description kept at original value for CloudFormation stability.
+  # IAM ManagedPolicy Description changes trigger resource replacement (no UpdatePolicyDescription API).
+  # Replacement fails when ManagedPolicyName is set (AlreadyExists). See docs for
+  # the service-envelope + deny guardrails architecture that the PolicyDocument implements.
+  PermissionBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-permission-boundary'
+      Description: Caps permissions for all roles created by your project's CDK stacks.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # --- SERVICE ENVELOPE ---
+          # All AWS services your project uses. Service-level wildcards are intentional:
+          # the boundary defines the perimeter; the IAM policies do the scoping.
+          - Sid: AllowProjectServices
+            Effect: Allow
+            Action:
+              - ec2:*
+              - autoscaling:*
+              - rds:*
+              - rds-data:*
+              - lambda:*
+              - apigateway:*
+              - cloudformation:*
+              - cloudfront:*
+              - s3:*
+              - kms:*
+              - secretsmanager:*
+              - cognito-idp:*
+              - bedrock:*
+              - logs:*
+              - cloudwatch:*
+              - xray:*
+              - events:*
+              - sns:*
+              - ssm:*
+              - wafv2:*
+              - tag:*
+            Resource: '*'
+          # --- IAM: enumerated actions only (NOT iam:*) ---
+          # CFN execution role needs role/policy management for CDK deployments.
+          # Lambda runtime roles don't get IAM actions via their own policies,
+          # but the boundary must allow them for the CFN execution role.
+          # Dangerous IAM actions (CreateUser, CreateAccessKey) are explicitly
+          # denied below — the deny overrides this allow.
+          - Sid: AllowIAMManagement
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:GetRole
+              - iam:UpdateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:ListRoleTags
+              - iam:PassRole
+              - iam:PutRolePermissionsBoundary
+              - iam:CreatePolicy
+              - iam:DeletePolicy
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicyVersion
+              - iam:ListPolicyVersions
+              - iam:TagPolicy
+              - iam:UntagPolicy
+              - iam:CreateInstanceProfile
+              - iam:DeleteInstanceProfile
+              - iam:GetInstanceProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:ListRoles
+              - iam:ListPolicies
+            Resource: '*'
+          # --- STS: identity verification only ---
+          - Sid: AllowSTSIdentity
+            Effect: Allow
+            Action:
+              - sts:GetCallerIdentity
+            Resource: '*'
+          # === DENY GUARDRAILS (defense-in-depth) ===
+          # These OVERRIDE all allows above. Even if the 5 CFN execution
+          # policies or a Lambda policy grants these actions, the boundary blocks them.
+          #
+          # D1: Credential escalation — no IAM users, access keys, or login profiles
+          - Sid: DenyCredentialEscalation
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:CreateAccessKey
+              - iam:DeleteAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:AttachUserPolicy
+              - iam:PutUserPolicy
+              - iam:AddUserToGroup
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateAccountPasswordPolicy
+            Resource: '*'
+          # D2: Account/org-level changes — no blast radius expansion
+          - Sid: DenyAccountLevel
+            Effect: Deny
+            Action:
+              - organizations:*
+              - account:*
+            Resource: '*'
+          # D3: Boundary bypass — cannot remove boundary from any role
+          - Sid: DenyBoundaryRemoval
+            Effect: Deny
+            Action:
+              - iam:DeleteRolePermissionsBoundary
+            Resource: '*'
+          # D4: Lateral movement — CDK-created roles cannot assume other roles
+          - Sid: DenyAssumeRole
+            Effect: Deny
+            Action:
+              - sts:AssumeRole
+            Resource: '*'
+
+  # ============================================================
+  # LAYER 4: AI Agent Deployment Role
+  # CDK orchestration + scoped verification + project data operations.
+  #
+  # This role is NOT purely read-only. It includes:
+  #   - CDK bootstrap role assumption (deployment orchestration)
+  #   - Read-only verification across all project services
+  #   - RDS Data API execution (schema migrations, testing)
+  #   - Bedrock model invocation (integration testing)
+  #   - Lambda invocation (integration testing, scoped to project)
+  #   - S3 read/write on project buckets (document uploads)
+  #   - Secrets Manager read on project secrets (RDS Data API auth)
+  #
+  # Runtime permissions are scoped to project-prefixed resources.
+  # The role does NOT have IAM modification permissions or access
+  # to resources outside the project namespace.
+  # ============================================================
+
+  AIAgentDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-ai-agent-deploy'
+      Description: Scoped deployment role for AI coding agents - CDK orchestration and verification
+      MaxSessionDuration: 3600
+      # Trust policy uses the exact SSO role ARN as Principal rather than
+      # Principal:root + ArnLike wildcard. This is an explicit trust boundary:
+      # only the specific SSO-generated role can assume the deploy role.
+      #
+      # Trade-off: if the SSO permission set assignment is deleted and recreated,
+      # the role suffix changes and this stack must be redeployed with the new ARN.
+      # We accept this because: (1) permission set recreation is rare, (2) a stack
+      # update takes 2 minutes, and (3) explicit principal matching is a stronger
+      # security posture than wildcard patterns.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowTrustedPrincipal
+            Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+        - Key: Purpose
+          Value: ai-agent-deployment
+
+  AIAgentDeployPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-ai-agent-deploy-policy'
+      Description: AI agent permissions - CDK orchestration + read-only verification
+      Roles:
+        - !Ref AIAgentDeployRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AssumeCDKRoles
+            Effect: Allow
+            Action: sts:AssumeRole
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/cdk-${CDKQualifier}-deploy-role-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/cdk-${CDKQualifier}-file-publishing-role-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/cdk-${CDKQualifier}-image-publishing-role-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/cdk-${CDKQualifier}-lookup-role-${AWS::AccountId}-${AWS::Region}'
+          - Sid: CDKBucket
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:GetBucketLocation
+              - s3:ListBucket
+            Resource:
+              - !Sub 'arn:aws:s3:::cdk-${CDKQualifier}-assets-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:aws:s3:::cdk-${CDKQualifier}-assets-${AWS::AccountId}-${AWS::Region}/*'
+          - Sid: CFNRead
+            Effect: Allow
+            Action:
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:ListStacks
+            Resource: '*'
+          - Sid: VerifyInfra
+            Effect: Allow
+            Action:
+              - ec2:DescribeVpcs
+              - ec2:DescribeSubnets
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeNatGateways
+              - ec2:DescribeVpcEndpoints
+              - ec2:DescribeRouteTables
+              - ec2:DescribeInstances
+              - ec2:DescribeFlowLogs
+              - rds:DescribeDBClusters
+              - rds:DescribeDBInstances
+              - rds:DescribeDBSubnetGroups
+              - rds:ListTagsForResource
+              - cognito-idp:DescribeUserPool
+              - cognito-idp:DescribeUserPoolClient
+              - cognito-idp:ListUserPools
+              - cognito-idp:ListUserPoolClients
+            Resource: '*'
+          - Sid: DataAPI
+            Effect: Allow
+            Action:
+              - rds-data:ExecuteStatement
+              - rds-data:BatchExecuteStatement
+            Resource: !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${ProjectName}-*'
+          - Sid: VerifyAI
+            Effect: Allow
+            Action:
+              - bedrock:ListFoundationModels
+              - bedrock:GetFoundationModel
+              - bedrock:GetKnowledgeBase
+              - bedrock:ListKnowledgeBases
+              - bedrock:GetDataSource
+              - bedrock:ListDataSources
+              - bedrock:GetIngestionJob
+              - bedrock:ListIngestionJobs
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+              - bedrock:Retrieve
+              - bedrock:RetrieveAndGenerate
+              - bedrock:StartIngestionJob
+            Resource: '*'
+          - Sid: VerifyStorageOps
+            Effect: Allow
+            Action:
+              - s3:ListAllMyBuckets
+              - s3:GetBucketLocation
+            Resource: '*'
+          - Sid: S3ReadProject
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetObject
+            Resource:
+              - !Sub 'arn:aws:s3:::${ProjectName}-*'
+              - !Sub 'arn:aws:s3:::${ProjectName}-*/*'
+              - !Sub 'arn:aws:s3:::cdk-${CDKQualifier}-assets-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:aws:s3:::cdk-${CDKQualifier}-assets-${AWS::AccountId}-${AWS::Region}/*'
+          - Sid: S3WriteProject
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub 'arn:aws:s3:::${ProjectName}-*/*'
+          - Sid: VerifyOps
+            Effect: Allow
+            Action:
+              - cloudwatch:DescribeAlarms
+              - cloudwatch:GetDashboard
+              - cloudwatch:ListDashboards
+              - logs:DescribeLogGroups
+              - xray:GetServiceGraph
+              - secretsmanager:ListSecrets
+              - secretsmanager:DescribeSecret
+            Resource: '*'
+          # Secrets Manager read access for RDS Data API
+          # Required for: applying schema via Data API, Lambda database connections
+          # Scope: Project-prefixed secrets only
+          # Security: Approved by security review with conditions
+          - Sid: SecretsManagerRead
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource:
+              - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectName}/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceAccount': !Ref 'AWS::AccountId'
+          - Sid: Identity
+            Effect: Allow
+            Action: sts:GetCallerIdentity
+            Resource: '*'
+          - Sid: CostExplorer
+            Effect: Allow
+            Action: ce:GetCostAndUsage
+            Resource: '*'
+          - Sid: LambdaOps
+            Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+              - lambda:GetFunction
+              - lambda:ListFunctions
+            Resource:
+              - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-*'
+
+Outputs:
+  PermissionBoundaryArn:
+    Description: Permission boundary ARN - enforced on all CDK-created roles
+    Value: !Ref PermissionBoundary
+    Export:
+      Name: !Sub '${ProjectName}-permission-boundary-arn'
+
+  DeployRoleArn:
+    Description: ARN of the AI agent deployment role - configure in AWS CLI profile
+    Value: !GetAtt AIAgentDeployRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-ai-agent-deploy-role-arn'
+
+  DeployRoleName:
+    Description: Name of the AI agent deployment role
+    Value: !Ref AIAgentDeployRole

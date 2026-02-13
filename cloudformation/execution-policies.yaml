@@ -1,0 +1,695 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Five least-privilege CloudFormation execution policies for AI agent infrastructure.
+  Hybrid scoping: service wildcards for action coverage, resource ARN scoping for blast
+  radius control, tag-based conditions for KMS, deny guardrails for dangerous operations.
+  See docs/architecture.md for full scoping strategy details.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: myproject
+    MinLength: 1
+    MaxLength: 32
+    AllowedPattern: '^[a-z0-9-]+$'
+    Description: >
+      Project name used as resource prefix. All IAM policies will be named
+      {ProjectName}-cfn-exec-{group}. Use lowercase alphanumerics and hyphens only.
+
+Outputs:
+  CFNExecutionPolicyArns:
+    Description: >
+      Comma-separated ARNs of all 5 CFN execution policies.
+      Use this with: cdk bootstrap --cloudformation-execution-policies <value>
+    Value: !Sub >-
+      ${CFNExecSecurity},${CFNExecInfra},${CFNExecCompute},${CFNExecStorage},${CFNExecAIOps}
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-policy-arns'
+
+  CFNExecSecurityArn:
+    Description: ARN of CFN Execution Policy A (Security & IAM)
+    Value: !Ref CFNExecSecurity
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-security-arn'
+
+  CFNExecInfraArn:
+    Description: ARN of CFN Execution Policy B (Networking & Database)
+    Value: !Ref CFNExecInfra
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-infra-arn'
+
+  CFNExecComputeArn:
+    Description: ARN of CFN Execution Policy C (Compute & Platform)
+    Value: !Ref CFNExecCompute
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-compute-arn'
+
+  CFNExecStorageArn:
+    Description: ARN of CFN Execution Policy D (Storage & Encryption)
+    Value: !Ref CFNExecStorage
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-storage-arn'
+
+  CFNExecAIOpsArn:
+    Description: ARN of CFN Execution Policy E (AI & Observability)
+    Value: !Ref CFNExecAIOps
+    Export:
+      Name: !Sub '${ProjectName}-cfn-exec-aiops-arn'
+
+  RebootstrapCommand:
+    Description: >
+      Command to re-bootstrap CDK with scoped execution policies and the permission boundary.
+      Requires a separate base stack (e.g., base.yaml) that exports the permission boundary.
+    Value: !Sub >
+      cdk bootstrap aws://${AWS::AccountId}/${AWS::Region}
+      --cloudformation-execution-policies "${CFNExecSecurity},${CFNExecInfra},${CFNExecCompute},${CFNExecStorage},${CFNExecAIOps}"
+      --custom-permissions-boundary ${ProjectName}-permission-boundary
+
+  PermissionBoundaryImportKey:
+    Description: >
+      Fn::ImportValue key for the permission boundary ARN.
+      If you're using a separate base.yaml, ensure it exports the boundary with this key.
+    Value: !Sub '${ProjectName}-permission-boundary-arn'
+
+Resources:
+
+  # ============================================================
+  # CFN EXECUTION POLICY A: Security & IAM
+  # ============================================================
+  # SERVICE COVERAGE:
+  #   Manages IAM roles, policies, and instance profiles scoped to the project.
+  #   Also enforces deny guardrails to prevent privilege escalation and role tampering.
+  #
+  # WHEN YOU'D NEED THIS:
+  #   Always. Every CDK deployment needs IAM management to create/update roles
+  #   for Lambda, RDS, API Gateway, etc.
+  #
+  # CUSTOMIZATION:
+  #   If your project doesn't use Lambda or API Gateway, you can remove those
+  #   services from the PassRole condition. Deny guardrails should ALWAYS be present.
+
+  CFNExecSecurity:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-cfn-exec-security'
+      Description: 'CFN execution policy A: IAM + deny guardrails (credential escalation, boundary bypass, KMS hijack)'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # --- DENY GUARDRAIL D1: Credential Escalation ---
+          # Blocks creation of IAM users and access keys, which would allow
+          # lateral movement outside the CloudFormation context.
+          - Sid: DenyCredentialEscalation
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:CreateAccessKey
+              - iam:DeleteAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:AttachUserPolicy
+              - iam:PutUserPolicy
+              - iam:AddUserToGroup
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateAccountPasswordPolicy
+            Resource: '*'
+
+          # --- DENY GUARDRAIL D2: Account/Org Changes ---
+          # Prevents expansion of blast radius to AWS Organizations or account-level changes.
+          - Sid: DenyAccountLevel
+            Effect: Deny
+            Action:
+              - organizations:*
+              - account:*
+            Resource: '*'
+
+          # --- DENY GUARDRAIL D3a: Boundary Deletion ---
+          # Unconditionally prevents deletion of ANY permission boundary.
+          # Separated from D3b because iam:PermissionsBoundary condition key
+          # is absent for delete operations, making conditional denies ineffective.
+          - Sid: DenyBoundaryDeletion
+            Effect: Deny
+            Action:
+              - iam:DeleteRolePermissionsBoundary
+            Resource: '*'
+
+          # --- DENY GUARDRAIL D3b: Boundary Replacement ---
+          # Prevents replacing the permission boundary with a DIFFERENT boundary.
+          # Allows PutRolePermissionsBoundary ONLY when setting the project boundary
+          # (needed for CloudFormation to attach boundaries to new roles).
+          - Sid: DenyBoundaryReplacement
+            Effect: Deny
+            Action:
+              - iam:PutRolePermissionsBoundary
+            Resource: '*'
+            Condition:
+              StringNotEquals:
+                iam:PermissionsBoundary:
+                  - Fn::ImportValue: !Sub '${ProjectName}-permission-boundary-arn'
+
+          # --- DENY GUARDRAIL D4: Self-Modification ---
+          # Prevents this policy and others from being deleted or modified,
+          # protecting the permission boundary and deny guardrails themselves.
+          # Target: ai-agent-deploy role and all cfn-exec-* policies.
+          - Sid: DenySelfModify
+            Effect: Deny
+            Action:
+              - iam:DeletePolicy
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/${ProjectName}-cfn-exec-*'
+              - Fn::ImportValue: !Sub '${ProjectName}-permission-boundary-arn'
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-ai-agent-deploy'
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/${ProjectName}-ai-agent-deploy-policy'
+
+          # --- ALLOW: Create roles WITH permission boundary ---
+          # CloudFormation can create roles, but ONLY if the permission boundary
+          # is attached. This enforces the service-envelope at creation time.
+          - Sid: CreateRoleWithBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-*'
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary:
+                  - Fn::ImportValue: !Sub '${ProjectName}-permission-boundary-arn'
+
+          # --- ALLOW: Manage roles (scoped to project) ---
+          # Update, attach policies, tag roles. Used during CDK stack updates.
+          - Sid: ManageRoles
+            Effect: Allow
+            Action:
+              - iam:DeleteRole
+              - iam:GetRole
+              - iam:UpdateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:ListRoleTags
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-*'
+
+          # --- ALLOW: Pass role to services ---
+          # Lambda, RDS, Bedrock, API Gateway, and other services need the ability
+          # to assume roles. This is scoped to specific services to prevent
+          # passing roles to unintended services.
+          - Sid: PassRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-*'
+            Condition:
+              StringEquals:
+                iam:PassedToService:
+                  - lambda.amazonaws.com
+                  - rds.amazonaws.com
+                  - bedrock.amazonaws.com
+                  - events.amazonaws.com
+                  - cloudfront.amazonaws.com
+                  - apigateway.amazonaws.com
+                  - ec2.amazonaws.com
+                  - logs.amazonaws.com
+                  - vpc-flow-logs.amazonaws.com
+
+          # --- ALLOW: Create service-linked roles ---
+          # Some AWS services (RDS, Bedrock, WAF) create service-linked roles automatically.
+          # This allows CloudFormation to create them on demand.
+          - Sid: ServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/aws-service-role/*'
+            Condition:
+              StringEquals:
+                iam:AWSServiceName:
+                  - autoscaling.amazonaws.com
+                  - bedrock.amazonaws.com
+                  - rds.amazonaws.com
+                  - elasticloadbalancing.amazonaws.com
+                  - wafv2.amazonaws.com
+
+          # --- ALLOW: Manage managed policies (scoped to project) ---
+          # Create, update, and delete inline policies within the project namespace.
+          - Sid: ManagePolicies
+            Effect: Allow
+            Action:
+              - iam:CreatePolicy
+              - iam:DeletePolicy
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicyVersion
+              - iam:ListPolicyVersions
+              - iam:TagPolicy
+              - iam:UntagPolicy
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/${ProjectName}-*'
+
+          # --- ALLOW: Manage instance profiles ---
+          # EC2 instances and some services use instance profiles to assume roles.
+          # Scoped to project prefix.
+          - Sid: InstanceProfiles
+            Effect: Allow
+            Action:
+              - iam:CreateInstanceProfile
+              - iam:DeleteInstanceProfile
+              - iam:GetInstanceProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+            Resource:
+              - !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/${ProjectName}-*'
+
+          # --- ALLOW: Read IAM resources (unscoped) ---
+          # CloudFormation needs to discover existing roles and policies.
+          # Read operations are unscoped because they don't modify resources.
+          - Sid: IAMRead
+            Effect: Allow
+            Action:
+              - iam:ListRoles
+              - iam:ListPolicies
+              - iam:GetRole
+              - iam:GetPolicy
+            Resource: '*'
+
+  # ============================================================
+  # CFN EXECUTION POLICY B: Networking & Database
+  # ============================================================
+  # SERVICE COVERAGE:
+  #   - EC2: VPCs, subnets, security groups, NAT gateways, VPC endpoints
+  #   - RDS: Aurora, MySQL, PostgreSQL, cluster management
+  #   - Cognito: User pools, client management, MFA configuration
+  #   - AutoScaling: Auto-scaling groups (for managed Kubernetes or ASG-based services)
+  #
+  # RESOURCE SCOPING:
+  #   - EC2: Resource: '*' (VPC resources use auto-generated IDs like vpc-xxx)
+  #   - RDS/RDS-Data: Scoped to ${ProjectName}-* clusters and subnet groups
+  #   - Cognito: Resource: '*' (user pool IDs are auto-generated)
+  #   - AutoScaling: Resource: '*' (ASG names are CDK-generated)
+  #
+  # EC2 COST GUARD:
+  #   RunInstances is constrained to t3/t4g nano/micro to prevent
+  #   expensive instance launches. Update the AllowedInstanceTypes list
+  #   if your project needs larger instances.
+  #
+  # CUSTOMIZATION:
+  #   - If you use managed Kubernetes (EKS), add "eks:*"
+  #   - If you use ElastiCache, add "elasticache:*"
+  #   - If you don't use Cognito, you can remove it (but it's low-risk)
+
+  CFNExecInfra:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-cfn-exec-infra'
+      Description: 'CFN execution policy B: VPC, RDS, Cognito, AutoScaling (resource-scoped where practical)'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # EC2: VPC management — Resource: * required because VPC, subnet,
+          # security group, NAT gateway, and VPC endpoint resources use
+          # auto-generated IDs (vpc-xxx, subnet-xxx, sg-xxx).
+          # Blast radius is controlled by the permission boundary service envelope.
+          - Sid: EC2Management
+            Effect: Allow
+            Action:
+              - ec2:*
+            Resource: '*'
+
+          # EC2 COST GUARD: Restrict RunInstances to small instance types.
+          # This prevents accidental or malicious launch of expensive instances.
+          # Applies to the instance resource only — other RunInstances sub-resources
+          # (security groups, subnets, volumes) are not constrained by type.
+          - Sid: DenyExpensiveInstances
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource: !Sub 'arn:aws:ec2:*:${AWS::AccountId}:instance/*'
+            Condition:
+              ForAnyValue:StringNotLike:
+                ec2:InstanceType:
+                  - t3.nano
+                  - t3.micro
+                  - t4g.nano
+                  - t4g.micro
+
+          # RDS: Scoped to project-prefixed clusters, instances, and subnet groups.
+          # Parameter groups use default names, so they remain unscoped.
+          - Sid: RDSManagement
+            Effect: Allow
+            Action:
+              - rds:*
+            Resource:
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:cluster:${ProjectName}-*'
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:db:${ProjectName}-*'
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:subgrp:${ProjectName}-*'
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:cluster-pg:*'
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:pg:*'
+
+          # RDS read-only: CloudFormation needs to discover existing clusters.
+          - Sid: RDSRead
+            Effect: Allow
+            Action:
+              - rds:Describe*
+              - rds:ListTagsForResource
+            Resource: '*'
+
+          # RDS Data API: Scoped to project clusters only.
+          - Sid: RDSDataAPI
+            Effect: Allow
+            Action:
+              - rds-data:*
+            Resource:
+              - !Sub 'arn:aws:rds:*:${AWS::AccountId}:cluster:${ProjectName}-*'
+
+          # Cognito: Resource: * required because user pool IDs are auto-generated.
+          # Blast radius is controlled by the permission boundary service envelope.
+          - Sid: CognitoManagement
+            Effect: Allow
+            Action:
+              - cognito-idp:*
+            Resource: '*'
+
+          # AutoScaling: Resource: * required because ASG names are CDK-generated.
+          - Sid: AutoScaling
+            Effect: Allow
+            Action:
+              - autoscaling:*
+            Resource: '*'
+
+  # ============================================================
+  # CFN EXECUTION POLICY C: Compute & Platform
+  # ============================================================
+  # SERVICE COVERAGE:
+  #   - Lambda: Function creation, update, deletion, layer management
+  #   - API Gateway: REST API, HTTP API, stages, integrations
+  #   - CloudFormation: Meta-operations (getting/validating templates)
+  #   - SSM: Parameter Store (if using Parameter Store for config)
+  #
+  # RESOURCE SCOPING:
+  #   - Lambda: Scoped to ${ProjectName}-* functions
+  #   - CloudFormation: Scoped to ${ProjectName}-* and cdk-* stacks
+  #   - API Gateway: Resource: '*' (API IDs are auto-generated)
+  #   - SSM: Scoped to /${ProjectName}/* parameters
+  #
+  # CUSTOMIZATION:
+  #   - If you use Step Functions for orchestration, add "states:*"
+  #   - Remove SSM if you're not using Parameter Store
+
+  CFNExecCompute:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-cfn-exec-compute'
+      Description: 'CFN execution policy C: Lambda, API Gateway, CloudFormation, SSM (resource-scoped where practical)'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Lambda: Scoped to project-prefixed functions.
+          - Sid: LambdaManagement
+            Effect: Allow
+            Action:
+              - lambda:*
+            Resource:
+              - !Sub 'arn:aws:lambda:*:${AWS::AccountId}:function:${ProjectName}-*'
+              - !Sub 'arn:aws:lambda:*:${AWS::AccountId}:layer:${ProjectName}-*'
+              - !Sub 'arn:aws:lambda:*:${AWS::AccountId}:layer:${ProjectName}-*:*'
+              - !Sub 'arn:aws:lambda:*:${AWS::AccountId}:event-source-mapping:*'
+
+          # Lambda read-only: CloudFormation needs to discover existing functions.
+          - Sid: LambdaRead
+            Effect: Allow
+            Action:
+              - lambda:Get*
+              - lambda:List*
+            Resource: '*'
+
+          # API Gateway: Resource: * required because API IDs are auto-generated.
+          # Blast radius is controlled by the permission boundary service envelope.
+          - Sid: APIGatewayManagement
+            Effect: Allow
+            Action:
+              - apigateway:*
+            Resource: '*'
+
+          # CloudFormation: Scoped to project and CDK stacks.
+          - Sid: CloudFormationManagement
+            Effect: Allow
+            Action:
+              - cloudformation:*
+            Resource:
+              - !Sub 'arn:aws:cloudformation:*:${AWS::AccountId}:stack/${ProjectName}-*/*'
+              - !Sub 'arn:aws:cloudformation:*:${AWS::AccountId}:stack/cdk-*/*'
+
+          # CloudFormation read-only: CloudFormation needs to discover stacks.
+          - Sid: CloudFormationRead
+            Effect: Allow
+            Action:
+              - cloudformation:Describe*
+              - cloudformation:List*
+              - cloudformation:Get*
+            Resource: '*'
+
+          # SSM Parameter Store: Scoped to project-prefixed parameters.
+          - Sid: SSMManagement
+            Effect: Allow
+            Action:
+              - ssm:*
+            Resource:
+              - !Sub 'arn:aws:ssm:*:${AWS::AccountId}:parameter/${ProjectName}/*'
+
+          # SSM read-only: CloudFormation needs to discover parameters.
+          - Sid: SSMRead
+            Effect: Allow
+            Action:
+              - ssm:Get*
+              - ssm:Describe*
+              - ssm:List*
+            Resource: '*'
+
+          - Sid: STS
+            Effect: Allow
+            Action: sts:GetCallerIdentity
+            Resource: '*'
+
+  # ============================================================
+  # CFN EXECUTION POLICY D: Storage & Encryption
+  # ============================================================
+  # SERVICE COVERAGE:
+  #   - S3: Bucket creation, versioning, public access blocks, website hosting
+  #   - CloudFront: Distribution creation, caching, origin access control
+  #   - KMS: Key creation, policy management, key rotation (with deny guardrail)
+  #   - Secrets Manager: Secret creation, rotation, access control
+  #
+  # RESOURCE SCOPING:
+  #   - S3: Scoped to ${ProjectName}-* and cdk-* buckets
+  #   - Secrets Manager: Scoped to ${ProjectName}* secrets
+  #   - CloudFront: Resource: '*' (distribution IDs are auto-generated)
+  #   - KMS: Resource: '*' (key IDs, not names) — protected by DenyKMSHijack
+  #
+  # DENY GUARDRAIL: DenyKMSHijack
+  #   Prevents tampering with KMS keys outside the project scope.
+  #   Even with kms:* above, this deny overrides for untagged/external keys.
+
+  CFNExecStorage:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-cfn-exec-storage'
+      Description: 'CFN execution policy D: S3, CloudFront, KMS, Secrets Manager (resource-scoped where practical)'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # S3: Scoped to project-prefixed and CDK bootstrap buckets.
+          - Sid: S3Management
+            Effect: Allow
+            Action:
+              - s3:*
+            Resource:
+              - !Sub 'arn:aws:s3:::${ProjectName}-*'
+              - !Sub 'arn:aws:s3:::${ProjectName}-*/*'
+              - 'arn:aws:s3:::cdk-*'
+              - 'arn:aws:s3:::cdk-*/*'
+
+          # S3 read-only: CloudFormation needs to discover existing buckets.
+          - Sid: S3Read
+            Effect: Allow
+            Action:
+              - s3:ListAllMyBuckets
+              - s3:GetBucketLocation
+              - s3:GetBucketPolicy
+              - s3:GetBucketVersioning
+              - s3:GetBucketPublicAccessBlock
+              - s3:GetEncryptionConfiguration
+            Resource: '*'
+
+          # CloudFront: Resource: * required because distribution IDs are auto-generated.
+          - Sid: CloudFrontManagement
+            Effect: Allow
+            Action:
+              - cloudfront:*
+            Resource: '*'
+
+          # KMS: Resource: * because key IDs are auto-generated.
+          # DenyKMSHijack (below) prevents modification of non-project keys.
+          - Sid: KMSManagement
+            Effect: Allow
+            Action:
+              - kms:*
+            Resource: '*'
+
+          # --- DENY GUARDRAIL: Prevent KMS key hijacking ---
+          # Even with kms:* above, this deny overrides for keys outside the project.
+          # Keys are identified by the "Project" tag set in your CloudFormation templates.
+          # This prevents accidental or malicious modification of shared infrastructure keys.
+          - Sid: DenyKMSHijack
+            Effect: Deny
+            Action:
+              - kms:PutKeyPolicy
+              - kms:ScheduleKeyDeletion
+              - kms:DisableKey
+            Resource: '*'
+            Condition:
+              StringNotEquals:
+                aws:ResourceTag/Project: !Ref ProjectName
+
+          # Secrets Manager: Scoped to project-prefixed secrets.
+          - Sid: SecretsManagement
+            Effect: Allow
+            Action:
+              - secretsmanager:*
+            Resource:
+              - !Sub 'arn:aws:secretsmanager:*:${AWS::AccountId}:secret:${ProjectName}*'
+
+          # Secrets Manager read-only: CloudFormation needs to discover secrets.
+          - Sid: SecretsRead
+            Effect: Allow
+            Action:
+              - secretsmanager:ListSecrets
+              - secretsmanager:DescribeSecret
+            Resource: '*'
+
+  # ============================================================
+  # CFN EXECUTION POLICY E: AI & Observability
+  # ============================================================
+  # SERVICE COVERAGE:
+  #   - Bedrock: Knowledge base creation, data source management, model invocation
+  #   - CloudWatch: Log groups, dashboards, alarms, metrics
+  #   - X-Ray: Service map, trace collection, sampling configuration
+  #   - WAF v2: Web ACLs, IP sets, rules (for API Gateway and CloudFront protection)
+  #   - EventBridge: Rules, targets, event buses (for serverless event routing)
+  #   - SNS: Topics, subscriptions, message delivery (for notifications and alerts)
+  #
+  # RESOURCE SCOPING:
+  #   - CloudWatch Logs: Scoped to /aws/lambda/${ProjectName}-* and ${ProjectName}-*
+  #   - EventBridge: Scoped to ${ProjectName}-* rules
+  #   - SNS: Scoped to ${ProjectName}-* topics
+  #   - Bedrock: Resource: '*' (knowledge base IDs are auto-generated)
+  #   - CloudWatch Metrics/Alarms: Resource: '*' (metric namespaces, not names)
+  #   - WAF: Resource: '*' (ACL IDs are auto-generated)
+  #   - X-Ray: Resource: '*' (trace IDs are auto-generated)
+
+  CFNExecAIOps:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-cfn-exec-aiops'
+      Description: 'CFN execution policy E: Bedrock, CloudWatch, X-Ray, WAF, EventBridge, SNS (resource-scoped where practical)'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Bedrock: Resource: * because knowledge base IDs are auto-generated.
+          - Sid: BedrockManagement
+            Effect: Allow
+            Action:
+              - bedrock:*
+            Resource: '*'
+
+          # CloudWatch Logs: Scoped to project-prefixed log groups.
+          - Sid: LogsManagement
+            Effect: Allow
+            Action:
+              - logs:*
+            Resource:
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-*'
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-*:*'
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/apigateway/${ProjectName}-*'
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/apigateway/${ProjectName}-*:*'
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:${ProjectName}-*'
+              - !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:${ProjectName}-*:*'
+
+          # CloudWatch Logs read-only: CloudFormation needs to discover log groups.
+          - Sid: LogsRead
+            Effect: Allow
+            Action:
+              - logs:Describe*
+              - logs:List*
+            Resource: '*'
+
+          # CloudWatch metrics, alarms, dashboards: Resource: * because metric
+          # namespaces and alarm names are CDK-generated.
+          - Sid: CloudWatchManagement
+            Effect: Allow
+            Action:
+              - cloudwatch:*
+            Resource: '*'
+
+          # X-Ray: Resource: * because trace IDs are auto-generated.
+          - Sid: XRayManagement
+            Effect: Allow
+            Action:
+              - xray:*
+            Resource: '*'
+
+          # WAF v2: Resource: * because ACL IDs are auto-generated.
+          - Sid: WAFManagement
+            Effect: Allow
+            Action:
+              - wafv2:*
+            Resource: '*'
+
+          # EventBridge: Scoped to project-prefixed rules.
+          - Sid: EventBridgeManagement
+            Effect: Allow
+            Action:
+              - events:*
+            Resource:
+              - !Sub 'arn:aws:events:*:${AWS::AccountId}:rule/${ProjectName}-*'
+              - !Sub 'arn:aws:events:*:${AWS::AccountId}:event-bus/${ProjectName}-*'
+
+          # EventBridge read-only: CloudFormation needs to discover rules.
+          - Sid: EventBridgeRead
+            Effect: Allow
+            Action:
+              - events:Describe*
+              - events:List*
+            Resource: '*'
+
+          # SNS: Scoped to project-prefixed topics.
+          - Sid: SNSManagement
+            Effect: Allow
+            Action:
+              - sns:*
+            Resource:
+              - !Sub 'arn:aws:sns:*:${AWS::AccountId}:${ProjectName}-*'
+
+          # SNS read-only: CloudFormation needs to discover topics.
+          - Sid: SNSRead
+            Effect: Allow
+            Action:
+              - sns:List*
+              - sns:Get*
+            Resource: '*'

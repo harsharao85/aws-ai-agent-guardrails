@@ -1,0 +1,30 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Private working documents (not for public repo)
+career-assets/
+additional_reference_documentation/
+HANDOFF.md
+
+# Editor and IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node
+node_modules/
+*.tgz
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# CDK
+cdk.out/
+
+# Temporary files
+/tmp/
+*.log
